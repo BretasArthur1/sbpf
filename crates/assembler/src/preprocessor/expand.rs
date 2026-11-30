@@ -650,19 +650,64 @@ fn find_endr_block(
 
 #[cfg(test)]
 mod tests {
-    use {super::*, crate::preprocessor::source_map::FileId};
+    use {
+        super::*,
+        crate::preprocessor::{include::resolve_includes, source_map::FileRegistry},
+    };
 
-    fn make_line(text: &str, line: u32) -> SourceLine {
-        SourceLine {
-            text: text.to_string(),
-            origin: SourceOrigin::new(FileId(0), line),
-        }
+    fn make_lines(src: &str) -> Vec<SourceLine> {
+        let src = src.strip_prefix('\n').unwrap_or(src).trim_end();
+        resolve_includes(src, "test.s", None, &mut FileRegistry::new()).unwrap()
     }
 
-    fn expand_and_collect(lines: Vec<SourceLine>) -> Vec<String> {
+    /// Expands `lines` and splits each output line into tokens. Whitespace and
+    /// commas outside string literals separate tokens; commas are kept as
+    /// tokens of their own.
+    fn expand_and_collect(lines: Vec<SourceLine>) -> Vec<Vec<String>> {
         let (result, errors) = expand_macros(lines).unwrap();
         assert!(errors.is_empty(), "Unexpected errors: {:?}", errors);
-        result.iter().map(|l| l.text.clone()).collect()
+        result
+            .iter()
+            .map(|line| {
+                let mut tokens = Vec::new();
+                let mut current = String::new();
+                let mut in_string = false;
+                let mut escape_next = false;
+
+                for ch in line.text.chars() {
+                    if escape_next {
+                        current.push(ch);
+                        escape_next = false;
+                        continue;
+                    }
+
+                    match ch {
+                        '\\' if in_string => {
+                            current.push(ch);
+                            escape_next = true;
+                        }
+                        '"' => {
+                            in_string = !in_string;
+                            current.push(ch);
+                        }
+                        c if !in_string && (c == ',' || c.is_whitespace()) => {
+                            if !current.is_empty() {
+                                tokens.push(std::mem::take(&mut current));
+                            }
+                            if c == ',' {
+                                tokens.push(",".to_string());
+                            }
+                        }
+                        _ => current.push(ch),
+                    }
+                }
+
+                if !current.is_empty() {
+                    tokens.push(current);
+                }
+                tokens
+            })
+            .collect()
     }
 
     #[test]
@@ -722,120 +767,152 @@ mod tests {
 
     #[test]
     fn test_simple_macro_expansion() {
-        let lines = vec![
-            make_line(".macro NOP", 1),
-            make_line("    mov64 r0, 0", 2),
-            make_line(".endm", 3),
-            make_line("NOP", 4),
-        ];
+        let lines = make_lines(
+            r"
+            .macro NOP
+                mov64 r0, 0
+            .endm
+            NOP
+            ",
+        );
 
         let result = expand_and_collect(lines);
-        assert_eq!(result, vec!["    mov64 r0, 0"]);
+        assert_eq!(result, vec![vec!["mov64", "r0", ",", "0"]]);
     }
 
     #[test]
     fn test_labels_before_macro_call() {
-        let lines = vec![
-            make_line(".macro SET reg, val", 1),
-            make_line("    mov64 \\reg, \\val", 2),
-            make_line(".endm", 3),
-            make_line("start: SET r0, 5", 4),
-            make_line("naïve: b: SET r1, 6", 5),
-        ];
+        let lines = make_lines(
+            r"
+            .macro SET reg, val
+                mov64 \reg, \val
+            .endm
+            start: SET r0, 5
+            naïve: b: SET r1, 6
+            ",
+        );
 
         let result = expand_and_collect(lines);
         assert_eq!(
             result,
-            vec!["start:", "    mov64 r0, 5", "naïve: b:", "    mov64 r1, 6"]
+            vec![
+                vec!["start:"],
+                vec!["mov64", "r0", ",", "5"],
+                vec!["naïve:", "b:"],
+                vec!["mov64", "r1", ",", "6"]
+            ]
         );
     }
 
     #[test]
     fn test_macro_with_args() {
-        let lines = vec![
-            make_line(".macro MOV dst, src", 1),
-            make_line("    mov64 \\dst, \\src", 2),
-            make_line(".endm", 3),
-            make_line("MOV r1, r2", 4),
-        ];
+        let lines = make_lines(
+            r"
+            .macro MOV dst, src
+                mov64 \dst, \src
+            .endm
+            MOV r1, r2
+            ",
+        );
 
         let result = expand_and_collect(lines);
-        assert_eq!(result, vec!["    mov64 r1, r2"]);
+        assert_eq!(result, vec![vec!["mov64", "r1", ",", "r2"]]);
     }
 
     #[test]
     fn test_macro_with_default() {
-        let lines = vec![
-            make_line(".macro SET reg, val=0", 1),
-            make_line("    mov64 \\reg, \\val", 2),
-            make_line(".endm", 3),
-            make_line("SET r1", 4),
-            make_line("SET r2, 42", 5),
-        ];
+        let lines = make_lines(
+            r"
+            .macro SET reg, val=0
+                mov64 \reg, \val
+            .endm
+            SET r1
+            SET r2, 42
+            ",
+        );
 
         let result = expand_and_collect(lines);
-        assert_eq!(result, vec!["    mov64 r1, 0", "    mov64 r2, 42"]);
+        assert_eq!(
+            result,
+            vec![
+                vec!["mov64", "r1", ",", "0"],
+                vec!["mov64", "r2", ",", "42"]
+            ]
+        );
     }
 
     #[test]
     fn test_macro_unique_id() {
-        let lines = vec![
-            make_line(".macro LOOP", 1),
-            make_line("loop_\\@:", 2),
-            make_line(".endm", 3),
-            make_line("LOOP", 4),
-            make_line("LOOP", 5),
-        ];
+        let lines = make_lines(
+            r"
+            .macro LOOP
+            loop_\@:
+            .endm
+            LOOP
+            LOOP
+            ",
+        );
 
         let result = expand_and_collect(lines);
         assert_eq!(result.len(), 2);
-        assert!(result.iter().all(|s| {
-            s.starts_with("loop_")
-                && s.ends_with(':')
-                && s["loop_".len()..s.len() - 1].parse::<u64>().is_ok()
-        }));
+        assert!(result.iter().all(|line| matches!(
+            line.as_slice(),
+            [label] if label
+                .strip_prefix("loop_")
+                .and_then(|s| s.strip_suffix(':'))
+                .is_some_and(|id| id.parse::<u64>().is_ok())
+        )));
         assert_ne!(result[0], result[1]);
     }
 
     #[test]
     fn test_macro_concatenation() {
-        let lines = vec![
-            make_line(".macro DEF_STR name, text", 1),
-            make_line("\\name:", 2),
-            make_line("    .ascii \\text", 3),
-            make_line("\\name\\()_end:", 4),
-            make_line(".endm", 5),
-            make_line("DEF_STR e1, \"error\"", 6),
-        ];
+        let lines = make_lines(
+            r#"
+            .macro DEF_STR name, text
+            \name:
+                .ascii \text
+            \name\()_end:
+            .endm
+            DEF_STR e1, "error"
+            "#,
+        );
 
         let result = expand_and_collect(lines);
-        assert_eq!(result, vec!["e1:", "    .ascii \"error\"", "e1_end:"]);
+        assert_eq!(
+            result,
+            vec![vec!["e1:"], vec![".ascii", "\"error\""], vec!["e1_end:"]]
+        );
     }
 
     #[test]
     fn test_nested_macro_expansion() {
-        let lines = vec![
-            make_line(".macro INNER val", 1),
-            make_line("    mov64 r0, \\val", 2),
-            make_line(".endm", 3),
-            make_line(".macro OUTER val", 4),
-            make_line("INNER \\val", 5),
-            make_line(".endm", 6),
-            make_line("OUTER 42", 7),
-        ];
+        let lines = make_lines(
+            r"
+            .macro INNER val
+                mov64 r0, \val
+            .endm
+            .macro OUTER val
+            INNER \val
+            .endm
+            OUTER 42
+            ",
+        );
 
         let result = expand_and_collect(lines);
-        assert_eq!(result, vec!["    mov64 r0, 42"]);
+        assert_eq!(result, vec![vec!["mov64", "r0", ",", "42"]]);
     }
 
     #[test]
     fn test_recursion_limit() {
-        let lines = vec![
-            make_line(".macro FOREVER", 1),
-            make_line("FOREVER", 2),
-            make_line(".endm", 3),
-            make_line("FOREVER", 4),
-        ];
+        let lines = make_lines(
+            r"
+            .macro FOREVER
+            FOREVER
+            .endm
+            FOREVER
+            ",
+        );
 
         let (_, errors) = expand_macros(lines).unwrap();
         assert!(!errors.is_empty());
@@ -849,12 +926,14 @@ mod tests {
 
     #[test]
     fn test_wrong_arg_count() {
-        let lines = vec![
-            make_line(".macro NEED_TWO a, b", 1),
-            make_line("    mov64 \\a, \\b", 2),
-            make_line(".endm", 3),
-            make_line("NEED_TWO r1", 4),
-        ];
+        let lines = make_lines(
+            r"
+            .macro NEED_TWO a, b
+                mov64 \a, \b
+            .endm
+            NEED_TWO r1
+            ",
+        );
 
         let (_, errors) = expand_macros(lines).unwrap();
         assert!(!errors.is_empty());
@@ -872,41 +951,53 @@ mod tests {
 
     #[test]
     fn test_vararg() {
-        let lines = vec![
-            make_line(".macro LOG fmt, args:vararg", 1),
-            make_line("    .ascii \\fmt", 2),
-            make_line("    .ascii \\args", 3),
-            make_line(".endm", 4),
-            make_line("LOG \"hello\", a, b, c", 5),
-        ];
+        let lines = make_lines(
+            r#"
+            .macro LOG fmt, args:vararg
+                .ascii \fmt
+                .ascii \args
+            .endm
+            LOG "hello", a, b, c
+            "#,
+        );
 
         let result = expand_and_collect(lines);
-        assert_eq!(result, vec!["    .ascii \"hello\"", "    .ascii a, b, c"]);
+        assert_eq!(
+            result,
+            vec![
+                vec![".ascii", "\"hello\""],
+                vec![".ascii", "a", ",", "b", ",", "c"]
+            ]
+        );
     }
 
     #[test]
     fn test_vararg_after_omitted_default() {
-        let lines = vec![
-            make_line(".macro LOG level=0, args:vararg", 1),
-            make_line("    mov64 r1, \\level", 2),
-            make_line(".endm", 3),
-            make_line("LOG", 4),
-        ];
+        let lines = make_lines(
+            r"
+            .macro LOG level=0, args:vararg
+                mov64 r1, \level
+            .endm
+            LOG
+            ",
+        );
 
         let result = expand_and_collect(lines);
-        assert_eq!(result, vec!["    mov64 r1, 0"]);
+        assert_eq!(result, vec![vec!["mov64", "r1", ",", "0"]]);
     }
 
     #[test]
     fn test_rept() {
-        let lines = vec![
-            make_line(".rept 3", 1),
-            make_line("    nop", 2),
-            make_line(".endr", 3),
-        ];
+        let lines = make_lines(
+            r"
+            .rept 3
+                nop
+            .endr
+            ",
+        );
 
         let result = expand_and_collect(lines);
-        assert_eq!(result, vec!["    nop", "    nop", "    nop"]);
+        assert_eq!(result, vec![vec!["nop"], vec!["nop"], vec!["nop"]]);
     }
 
     #[test]
@@ -931,26 +1022,30 @@ mod tests {
 
     #[test]
     fn test_rept_expression_from_macro_param() {
-        let lines = vec![
-            make_line(".macro FILL num", 1),
-            make_line("    .rept \\num + 1", 2),
-            make_line("        nop", 3),
-            make_line("    .endr", 4),
-            make_line(".endm", 5),
-            make_line("FILL 2", 6),
-        ];
+        let lines = make_lines(
+            r"
+            .macro FILL num
+                .rept \num + 1
+                    nop
+                .endr
+            .endm
+            FILL 2
+            ",
+        );
 
         let result = expand_and_collect(lines);
-        assert_eq!(result, vec!["        nop", "        nop", "        nop"]);
+        assert_eq!(result, vec![vec!["nop"], vec!["nop"], vec!["nop"]]);
     }
 
     #[test]
     fn test_rept_invalid_count() {
-        let lines = vec![
-            make_line(".rept foo", 1),
-            make_line("    nop", 2),
-            make_line(".endr", 3),
-        ];
+        let lines = make_lines(
+            r"
+            .rept foo
+                nop
+            .endr
+            ",
+        );
 
         let errors = expand_macros(lines).unwrap_err();
         assert!(matches!(
@@ -976,39 +1071,45 @@ mod tests {
 
     #[test]
     fn test_if_true_branch() {
-        let lines = vec![
-            make_line(".if 1", 1),
-            make_line("    mov64 r0, 1", 2),
-            make_line(".else", 3),
-            make_line("    mov64 r0, 2", 4),
-            make_line(".endif", 5),
-        ];
+        let lines = make_lines(
+            r"
+            .if 1
+                mov64 r0, 1
+            .else
+                mov64 r0, 2
+            .endif
+            ",
+        );
 
         let result = expand_and_collect(lines);
-        assert_eq!(result, vec!["    mov64 r0, 1"]);
+        assert_eq!(result, vec![vec!["mov64", "r0", ",", "1"]]);
     }
 
     #[test]
     fn test_if_false_branch() {
-        let lines = vec![
-            make_line(".if 2 > 3", 1),
-            make_line("    mov64 r0, 1", 2),
-            make_line(".else", 3),
-            make_line("    mov64 r0, 2", 4),
-            make_line(".endif", 5),
-        ];
+        let lines = make_lines(
+            r"
+            .if 2 > 3
+                mov64 r0, 1
+            .else
+                mov64 r0, 2
+            .endif
+            ",
+        );
 
         let result = expand_and_collect(lines);
-        assert_eq!(result, vec!["    mov64 r0, 2"]);
+        assert_eq!(result, vec![vec!["mov64", "r0", ",", "2"]]);
     }
 
     #[test]
     fn test_if_false_no_else() {
-        let lines = vec![
-            make_line(".if 0", 1),
-            make_line("    mov64 r0, 1", 2),
-            make_line(".endif", 3),
-        ];
+        let lines = make_lines(
+            r"
+            .if 0
+                mov64 r0, 1
+            .endif
+            ",
+        );
 
         let result = expand_and_collect(lines);
         assert!(result.is_empty());
@@ -1016,71 +1117,90 @@ mod tests {
 
     #[test]
     fn test_nested_if() {
-        let lines = vec![
-            make_line(".if 1", 1),
-            make_line("    .if 0", 2),
-            make_line("        nop1", 3),
-            make_line("    .else", 4),
-            make_line("        nop2", 5),
-            make_line("    .endif", 6),
-            make_line(".else", 7),
-            make_line("    nop3", 8),
-            make_line(".endif", 9),
-        ];
+        let lines = make_lines(
+            r"
+            .if 1
+                .if 0
+                    nop1
+                .else
+                    nop2
+                .endif
+            .else
+                nop3
+            .endif
+            ",
+        );
 
         let result = expand_and_collect(lines);
-        assert_eq!(result, vec!["        nop2"]);
+        assert_eq!(result, vec![vec!["nop2"]]);
     }
 
     #[test]
     fn test_if_from_macro_param() {
-        let lines = vec![
-            make_line(".macro SET_OR_NOP val", 1),
-            make_line("    .if \\val == 0", 2),
-            make_line("        mov64 r0, 0", 3),
-            make_line("    .else", 4),
-            make_line("        mov64 r0, \\val", 5),
-            make_line("    .endif", 6),
-            make_line(".endm", 7),
-            make_line("SET_OR_NOP 0", 8),
-            make_line("SET_OR_NOP 5", 9),
-        ];
+        let lines = make_lines(
+            r"
+            .macro SET_OR_NOP val
+                .if \val == 0
+                    mov64 r0, 0
+                .else
+                    mov64 r0, \val
+                .endif
+            .endm
+            SET_OR_NOP 0
+            SET_OR_NOP 5
+            ",
+        );
 
         let result = expand_and_collect(lines);
-        assert_eq!(result, vec!["        mov64 r0, 0", "        mov64 r0, 5"]);
+        assert_eq!(
+            result,
+            vec![vec!["mov64", "r0", ",", "0"], vec!["mov64", "r0", ",", "5"]]
+        );
     }
 
     #[test]
     fn test_if_inside_irp() {
-        let lines = vec![
-            make_line(".irp v, 0, 1, 2", 1),
-            make_line("    .if \\v != 1", 2),
-            make_line("        mov64 r0, \\v", 3),
-            make_line("    .endif", 4),
-            make_line(".endr", 5),
-        ];
+        let lines = make_lines(
+            r"
+            .irp v, 0, 1, 2
+                .if \v != 1
+                    mov64 r0, \v
+                .endif
+            .endr
+            ",
+        );
 
         let result = expand_and_collect(lines);
-        assert_eq!(result, vec!["        mov64 r0, 0", "        mov64 r0, 2"]);
+        assert_eq!(
+            result,
+            vec![vec!["mov64", "r0", ",", "0"], vec!["mov64", "r0", ",", "2"]]
+        );
     }
 
     #[test]
     fn test_rept_inside_if() {
-        let lines = vec![
-            make_line(".if 1", 1),
-            make_line("    .rept 2", 2),
-            make_line("        nop", 3),
-            make_line("    .endr", 4),
-            make_line(".endif", 5),
-        ];
+        let lines = make_lines(
+            r"
+            .if 1
+                .rept 2
+                    nop
+                .endr
+            .endif
+            ",
+        );
 
         let result = expand_and_collect(lines);
-        assert_eq!(result, vec!["        nop", "        nop"]);
+        assert_eq!(result, vec![vec!["nop"], vec!["nop"]]);
     }
 
     #[test]
     fn test_unclosed_if() {
-        let lines = vec![make_line(".if 1", 1), make_line("    nop", 2)];
+        let lines = make_lines(
+            r"
+            .if 1
+                nop
+            ",
+        );
 
         let errors = expand_macros(lines).unwrap_err();
         assert!(matches!(&errors[0].error, CompileError::UnclosedIf { .. }));
@@ -1089,11 +1209,13 @@ mod tests {
 
     #[test]
     fn test_invalid_if_condition() {
-        let lines = vec![
-            make_line(".if foo", 1),
-            make_line("    nop", 2),
-            make_line(".endif", 3),
-        ];
+        let lines = make_lines(
+            r"
+            .if foo
+                nop
+            .endif
+            ",
+        );
 
         let errors = expand_macros(lines).unwrap_err();
         assert!(matches!(
@@ -1104,7 +1226,12 @@ mod tests {
 
     #[test]
     fn test_stray_else() {
-        let lines = vec![make_line("    nop", 1), make_line(".else", 2)];
+        let lines = make_lines(
+            r"
+                nop
+            .else
+            ",
+        );
 
         let errors = expand_macros(lines).unwrap_err();
         assert!(matches!(&errors[0].error, CompileError::StrayElse { .. }));
@@ -1113,7 +1240,7 @@ mod tests {
 
     #[test]
     fn test_stray_endif() {
-        let lines = vec![make_line(".endif", 1)];
+        let lines = make_lines(".endif");
 
         let errors = expand_macros(lines).unwrap_err();
         assert!(matches!(&errors[0].error, CompileError::StrayEndif { .. }));
@@ -1122,13 +1249,15 @@ mod tests {
 
     #[test]
     fn test_duplicate_else() {
-        let lines = vec![
-            make_line(".if 1", 1),
-            make_line("    nop", 2),
-            make_line(".else", 3),
-            make_line(".else", 4),
-            make_line(".endif", 5),
-        ];
+        let lines = make_lines(
+            r"
+            .if 1
+                nop
+            .else
+            .else
+            .endif
+            ",
+        );
 
         let errors = expand_macros(lines).unwrap_err();
         assert!(matches!(
@@ -1140,11 +1269,13 @@ mod tests {
 
     #[test]
     fn test_rept_zero() {
-        let lines = vec![
-            make_line(".rept 0", 1),
-            make_line("    nop", 2),
-            make_line(".endr", 3),
-        ];
+        let lines = make_lines(
+            r"
+            .rept 0
+                nop
+            .endr
+            ",
+        );
 
         let result = expand_and_collect(lines);
         assert!(result.is_empty());
@@ -1152,147 +1283,179 @@ mod tests {
 
     #[test]
     fn test_irp() {
-        let lines = vec![
-            make_line(".irp reg, r1, r2, r3", 1),
-            make_line("    mov64 \\reg, 0", 2),
-            make_line(".endr", 3),
-        ];
-
-        let result = expand_and_collect(lines);
-        assert_eq!(
-            result,
-            vec!["    mov64 r1, 0", "    mov64 r2, 0", "    mov64 r3, 0"]
+        let lines = make_lines(
+            r"
+            .irp reg, r1, r2, r3
+                mov64 \reg, 0
+            .endr
+            ",
         );
-    }
-
-    #[test]
-    fn test_nested_rept() {
-        let lines = vec![
-            make_line(".rept 2", 1),
-            make_line("    .rept 3", 2),
-            make_line("        mov64 r1, 0x1", 3),
-            make_line("    .endr", 4),
-            make_line(".endr", 5),
-        ];
-
-        let result = expand_and_collect(lines);
-        assert_eq!(result.len(), 6);
-        assert!(result.iter().all(|s| s == "        mov64 r1, 0x1"));
-    }
-
-    #[test]
-    fn test_nested_irp() {
-        let lines = vec![
-            make_line(".irp reg, r1, r2", 1),
-            make_line("    .irp val, 0x1, 0x2", 2),
-            make_line("        mov64 \\reg, \\val", 3),
-            make_line("    .endr", 4),
-            make_line(".endr", 5),
-        ];
 
         let result = expand_and_collect(lines);
         assert_eq!(
             result,
             vec![
-                "        mov64 r1, 0x1",
-                "        mov64 r1, 0x2",
-                "        mov64 r2, 0x1",
-                "        mov64 r2, 0x2",
+                vec!["mov64", "r1", ",", "0"],
+                vec!["mov64", "r2", ",", "0"],
+                vec!["mov64", "r3", ",", "0"]
+            ]
+        );
+    }
+
+    #[test]
+    fn test_nested_rept() {
+        let lines = make_lines(
+            r"
+            .rept 2
+                .rept 3
+                    mov64 r1, 0x1
+                .endr
+            .endr
+            ",
+        );
+
+        let result = expand_and_collect(lines);
+        assert_eq!(
+            result,
+            vec![
+                vec!["mov64", "r1", ",", "0x1"],
+                vec!["mov64", "r1", ",", "0x1"],
+                vec!["mov64", "r1", ",", "0x1"],
+                vec!["mov64", "r1", ",", "0x1"],
+                vec!["mov64", "r1", ",", "0x1"],
+                vec!["mov64", "r1", ",", "0x1"]
+            ]
+        );
+    }
+
+    #[test]
+    fn test_nested_irp() {
+        let lines = make_lines(
+            r"
+            .irp reg, r1, r2
+                .irp val, 0x1, 0x2
+                    mov64 \reg, \val
+                .endr
+            .endr
+            ",
+        );
+
+        let result = expand_and_collect(lines);
+        assert_eq!(
+            result,
+            vec![
+                vec!["mov64", "r1", ",", "0x1"],
+                vec!["mov64", "r1", ",", "0x2"],
+                vec!["mov64", "r2", ",", "0x1"],
+                vec!["mov64", "r2", ",", "0x2"]
             ]
         );
     }
 
     #[test]
     fn test_rept_inside_irp() {
-        let lines = vec![
-            make_line(".irp r, r1, r2", 1),
-            make_line("    .rept 2", 2),
-            make_line("        mov64 \\r, 0x1", 3),
-            make_line("    .endr", 4),
-            make_line(".endr", 5),
-        ];
+        let lines = make_lines(
+            r"
+            .irp r, r1, r2
+                .rept 2
+                    mov64 \r, 0x1
+                .endr
+            .endr
+            ",
+        );
 
         let result = expand_and_collect(lines);
         assert_eq!(
             result,
             vec![
-                "        mov64 r1, 0x1",
-                "        mov64 r1, 0x1",
-                "        mov64 r2, 0x1",
-                "        mov64 r2, 0x1",
+                vec!["mov64", "r1", ",", "0x1"],
+                vec!["mov64", "r1", ",", "0x1"],
+                vec!["mov64", "r2", ",", "0x1"],
+                vec!["mov64", "r2", ",", "0x1"]
             ]
         );
     }
 
     #[test]
     fn test_irp_inside_rept() {
-        let lines = vec![
-            make_line(".rept 2", 1),
-            make_line("    .irp r, r1, r2", 2),
-            make_line("        mov64 \\r, 0x1", 3),
-            make_line("    .endr", 4),
-            make_line(".endr", 5),
-        ];
+        let lines = make_lines(
+            r"
+            .rept 2
+                .irp r, r1, r2
+                    mov64 \r, 0x1
+                .endr
+            .endr
+            ",
+        );
 
         let result = expand_and_collect(lines);
         assert_eq!(
             result,
             vec![
-                "        mov64 r1, 0x1",
-                "        mov64 r2, 0x1",
-                "        mov64 r1, 0x1",
-                "        mov64 r2, 0x1",
+                vec!["mov64", "r1", ",", "0x1"],
+                vec!["mov64", "r2", ",", "0x1"],
+                vec!["mov64", "r1", ",", "0x1"],
+                vec!["mov64", "r2", ",", "0x1"]
             ]
         );
     }
 
     #[test]
     fn test_rept_count_from_macro_param() {
-        let lines = vec![
-            make_line(".macro TEST num", 1),
-            make_line("    .rept \\num", 2),
-            make_line("        mov64 r1, 0x123", 3),
-            make_line("    .endr", 4),
-            make_line(".endm", 5),
-            make_line("TEST 3", 7),
-        ];
+        let lines = make_lines(
+            r"
+            .macro TEST num
+                .rept \num
+                    mov64 r1, 0x123
+                .endr
+            .endm
+            TEST 3
+            ",
+        );
 
         let result = expand_and_collect(lines);
         assert_eq!(
             result,
             vec![
-                "        mov64 r1, 0x123",
-                "        mov64 r1, 0x123",
-                "        mov64 r1, 0x123",
+                vec!["mov64", "r1", ",", "0x123"],
+                vec!["mov64", "r1", ",", "0x123"],
+                vec!["mov64", "r1", ",", "0x123"]
             ]
         );
     }
 
     #[test]
     fn test_irp_values_from_macro_vararg() {
-        let lines = vec![
-            make_line(".macro LOAD regs:vararg", 1),
-            make_line("    .irp r, \\regs", 2),
-            make_line("        mov64 \\r, 0x1", 3),
-            make_line("    .endr", 4),
-            make_line(".endm", 5),
-            make_line("LOAD r1, r2, r3", 7),
-        ];
+        let lines = make_lines(
+            r"
+            .macro LOAD regs:vararg
+                .irp r, \regs
+                    mov64 \r, 0x1
+                .endr
+            .endm
+            LOAD r1, r2, r3
+            ",
+        );
 
         let result = expand_and_collect(lines);
         assert_eq!(
             result,
             vec![
-                "        mov64 r1, 0x1",
-                "        mov64 r2, 0x1",
-                "        mov64 r3, 0x1",
+                vec!["mov64", "r1", ",", "0x1"],
+                vec!["mov64", "r2", ",", "0x1"],
+                vec!["mov64", "r3", ",", "0x1"]
             ]
         );
     }
 
     #[test]
     fn test_unclosed_rept() {
-        let lines = vec![make_line(".rept 3", 1), make_line("    nop", 2)];
+        let lines = make_lines(
+            r"
+            .rept 3
+                nop
+            ",
+        );
 
         let result = expand_macros(lines);
         assert!(result.is_err());
@@ -1306,62 +1469,66 @@ mod tests {
 
     #[test]
     fn test_full_example_from_spec() {
-        let lines = vec![
-            make_line(".macro DEF_STR name, text", 1),
-            make_line("\\name:", 2),
-            make_line("    .ascii \\text", 3),
-            make_line("\\name\\()_end:", 4),
-            make_line(".endm", 5),
-            make_line("", 6),
-            make_line(".macro RETURN_ERR code, msg", 7),
-            make_line("    lddw r0, \\code", 8),
-            make_line("    lddw r1, \\msg", 9),
-            make_line("    lddw r2, \\msg\\()_end - \\msg", 10),
-            make_line("    call sol_log_", 11),
-            make_line("    exit", 12),
-            make_line(".endm", 13),
-            make_line("", 14),
-            make_line("DEF_STR e1, \"error\"", 15),
-            make_line("", 16),
-            make_line("RETURN_ERR 1, e1", 17),
-        ];
+        let lines = make_lines(
+            r#"
+            .macro DEF_STR name, text
+            \name:
+                .ascii \text
+            \name\()_end:
+            .endm
 
+            .macro RETURN_ERR code, msg
+                lddw r0, \code
+                lddw r1, \msg
+                lddw r2, \msg\()_end - \msg
+                call sol_log_
+                exit
+            .endm
+
+            DEF_STR e1, "error"
+
+            RETURN_ERR 1, e1
+            "#,
+        );
+        // The blank lines between and after the definitions pass through.
         let result = expand_and_collect(lines);
         assert_eq!(
             result,
             vec![
-                "", // blank line between definitions
-                "", // blank line after definitions
-                "e1:",
-                "    .ascii \"error\"",
-                "e1_end:",
-                "", // blank line
-                "    lddw r0, 1",
-                "    lddw r1, e1",
-                "    lddw r2, e1_end - e1",
-                "    call sol_log_",
-                "    exit",
+                vec![],
+                vec![],
+                vec!["e1:"],
+                vec![".ascii", "\"error\""],
+                vec!["e1_end:"],
+                vec![],
+                vec!["lddw", "r0", ",", "1"],
+                vec!["lddw", "r1", ",", "e1"],
+                vec!["lddw", "r2", ",", "e1_end", "-", "e1"],
+                vec!["call", "sol_log_"],
+                vec!["exit"]
             ]
         );
     }
 
     #[test]
     fn test_passthrough_no_macros() {
-        let lines = vec![
-            make_line(".globl entrypoint", 1),
-            make_line("entrypoint:", 2),
-            make_line("    mov64 r1, 42", 3),
-            make_line("    exit", 4),
-        ];
+        let lines = make_lines(
+            r"
+            .globl entrypoint
+            entrypoint:
+                mov64 r1, 42
+                exit
+            ",
+        );
 
         let result = expand_and_collect(lines);
         assert_eq!(
             result,
             vec![
-                ".globl entrypoint",
-                "entrypoint:",
-                "    mov64 r1, 42",
-                "    exit",
+                vec![".globl", "entrypoint"],
+                vec!["entrypoint:"],
+                vec!["mov64", "r1", ",", "42"],
+                vec!["exit"]
             ]
         );
     }
